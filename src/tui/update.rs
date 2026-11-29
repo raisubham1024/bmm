@@ -19,7 +19,6 @@ fn is_forward_navigation(msg: &Message) -> bool {
             | Message::ShowFolders
             | Message::ShowGlobalTagsList
             | Message::ShowBookmarksForTag
-            | Message::ShowRelatedTags
             | Message::ShowView(ActivePane::TagsList)
             | Message::ShowView(ActivePane::Help)
             | Message::ShowView(ActivePane::SearchInput)
@@ -553,11 +552,27 @@ pub fn update(model: &mut Model, msg: Message) -> Vec<Command> {
         }
         Message::ShowRelatedTags => {
             if let Some(c) = model.request_related_tags() {
+                // like any other move to a new view: remember this one, so
+                // Esc comes back to it (nothing to remember when the key
+                // only showed a hint)
+                model.cancel_link_check();
+                if !model.skip_nav_push {
+                    let pane = model.active_pane;
+                    model.push_nav_snapshot(pane);
+                }
                 cmds.push(c);
             }
         }
         Message::RelatedTagsFetched(origin, related, errors) => {
-            if related.is_empty() {
+            // the answer to a Ctrl+T from the bookmarks of `origin`: if the
+            // user has moved on meanwhile (Esc, another tag, ...), it no
+            // longer belongs on screen
+            let still_wanted = model.active_pane == ActivePane::List
+                && model.bookmark_items.tag.as_deref() == Some(origin.as_str());
+
+            if !still_wanted {
+                // nothing to show
+            } else if related.is_empty() {
                 model.user_message = Some(UserMessage::info(&format!(
                     "no tags found for \"{origin}\""
                 )));
@@ -565,7 +580,7 @@ pub fn update(model: &mut Model, msg: Message) -> Vec<Command> {
                 model.show_related_tags(origin, related);
             }
 
-            if !errors.is_empty() {
+            if still_wanted && !errors.is_empty() {
                 model.user_message = Some(UserMessage::error(&format!(
                     "some databases couldn't be read: {}",
                     errors.join("; ")
@@ -1227,4 +1242,126 @@ pub fn update(model: &mut Model, msg: Message) -> Vec<Command> {
     }
 
     cmds
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::{SavedBookmark, TagStats};
+    use crate::persistence::RelatedTag;
+
+    async fn model_on_the_bookmarks_of_a_tag(tag: &str) -> Model {
+        let pool = sqlx::SqlitePool::connect("sqlite://:memory:")
+            .await
+            .expect("in-memory pool should open");
+        let mut model = Model::default(
+            &pool,
+            TuiContext::Tags,
+            TerminalDimensions {
+                width: 200,
+                height: 60,
+            },
+            "bmm.db".to_string(),
+        );
+
+        // Tags List -> Enter on `tag`
+        model.set_all_tag_items(vec![TagStats {
+            name: tag.to_string(),
+            num_bookmarks: 1,
+        }]);
+        model.active_pane = ActivePane::TagsList;
+        // Enter on the tag (remembers the Tags List for Esc), then its
+        // bookmarks arrive
+        update(&mut model, Message::ShowBookmarksForTag);
+        update(
+            &mut model,
+            Message::BookmarksForTagFetched(Ok(vec![SavedBookmark {
+                uri: "https://example.com".to_string(),
+                title: None,
+                tags: Some(tag.to_string()),
+            }])),
+        );
+        model
+    }
+
+    fn related(name: &str, hops: usize) -> RelatedTag {
+        RelatedTag {
+            name: name.to_string(),
+            hops,
+            num_bookmarks: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn ctrl_t_then_esc_comes_back_to_the_tags_bookmarks() {
+        let mut model = model_on_the_bookmarks_of_a_tag("cyber").await;
+        assert_eq!(model.active_pane, ActivePane::List);
+
+        // Ctrl+T asks for the related tags ...
+        let cmds = update(&mut model, Message::ShowRelatedTags);
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, Command::FetchRelatedTags(t) if t == "cyber"))
+        );
+
+        // ... and when they arrive, the Tags List shows them
+        update(
+            &mut model,
+            Message::RelatedTagsFetched(
+                "cyber".to_string(),
+                vec![related("cyber", 0), related("hacking", 1)],
+                vec![],
+            ),
+        );
+        assert_eq!(model.active_pane, ActivePane::TagsList);
+        assert_eq!(model.tag_items.items.len(), 2);
+        assert!(model.related_tags.is_some());
+
+        // Esc goes back to the bookmarks of "cyber", not the plain tag list
+        update(&mut model, Message::GoBackOrQuit);
+        assert_eq!(model.active_pane, ActivePane::List);
+        assert_eq!(model.bookmark_items.tag.as_deref(), Some("cyber"));
+        assert!(model.related_tags.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_arrives_after_the_user_moved_on_is_dropped() {
+        let mut model = model_on_the_bookmarks_of_a_tag("cyber").await;
+        update(&mut model, Message::ShowRelatedTags);
+
+        // the user goes back to the tag list before the answer arrives
+        update(&mut model, Message::GoBackOrQuit);
+        assert_eq!(model.active_pane, ActivePane::TagsList);
+
+        update(
+            &mut model,
+            Message::RelatedTagsFetched(
+                "cyber".to_string(),
+                vec![related("cyber", 0), related("hacking", 1)],
+                vec!["old.db: broken".to_string()],
+            ),
+        );
+
+        assert_eq!(model.active_pane, ActivePane::TagsList);
+        assert!(model.related_tags.is_none());
+        assert_eq!(model.tag_items.items.len(), 1);
+        assert!(model.user_message.is_none());
+    }
+
+    #[tokio::test]
+    async fn ctrl_t_on_a_list_that_is_not_a_tags_bookmarks_only_hints() {
+        let mut model = model_on_the_bookmarks_of_a_tag("cyber").await;
+        // a fresh list (eg. a search) is not "the bookmarks of a tag"
+        model.bookmark_items = BookmarkItems::from(Vec::<SavedBookmark>::new());
+
+        let cmds = update(&mut model, Message::ShowRelatedTags);
+
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| matches!(c, Command::FetchRelatedTags(_)))
+        );
+        assert!(model.user_message.is_some());
+        assert_eq!(model.active_pane, ActivePane::List);
+    }
 }

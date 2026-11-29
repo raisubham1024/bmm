@@ -3,11 +3,13 @@ use super::message::{DatabaseRenameOutcome, LinkCheckOutcome, Message, UrlsOpene
 use crate::common::DEFAULT_LIMIT;
 use crate::domain::{DraftBookmark, PotentialBookmark, Tag};
 use crate::persistence::{
-    DBError, SaveBookmarkOptions, count_bookmarks, create_or_update_bookmark,
-    delete_bookmarks_with_uris, get_all_bookmarks, get_bookmark_with_exact_uri, get_bookmarks,
-    get_bookmarks_by_query, get_bookmarks_with_notes, get_db_pool, get_note, get_starred_bookmarks,
-    find_related_tags, get_bookmark_tag_sets, get_starred_tag_names, get_starred_uris, get_tags, get_tags_with_stats, rename_bookmark_uri, rename_tag_name, set_note,
-    set_starred, set_tag_starred, toggle_starred,
+    DBError, SaveBookmarkOptions, SearchScope, SearchTerms, count_bookmarks,
+    create_or_update_bookmark, delete_bookmarks_with_uris, find_related_tags, get_all_bookmarks,
+    get_tag_links, get_bookmark_with_exact_uri, get_bookmarks,
+    get_bookmarks_by_loose_tag_match, get_bookmarks_by_query, get_bookmarks_with_notes,
+    get_db_pool, get_note, get_starred_bookmarks, get_starred_tag_names, get_starred_uris,
+    get_tags, get_tags_with_stats, rename_bookmark_uri, rename_tag_name, set_note, set_starred,
+    set_tag_starred, toggle_starred,
 };
 use sqlx::{Pool, Sqlite};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -61,8 +63,7 @@ pub(super) async fn handle_command(
         Command::SearchBookmarks(search_query, scope) => {
             let pool = pool.clone();
             tokio::spawn(async move {
-                let result =
-                    get_bookmarks_by_query(&pool, &search_query, DEFAULT_LIMIT, scope).await;
+                let result = search_with_loose_tags(&pool, &search_query, scope).await;
                 let message = Message::SearchFinished(result);
                 let _ = event_tx.try_send(message);
             });
@@ -96,6 +97,7 @@ pub(super) async fn handle_command(
             });
         }
         Command::FetchGlobalTags => {
+            let pool = pool.clone();
             tokio::spawn(async move {
                 let mut totals: std::collections::BTreeMap<String, i64> =
                     std::collections::BTreeMap::new();
@@ -104,7 +106,7 @@ pub(super) async fn handle_command(
                 let mut starred: std::collections::HashSet<String> =
                     std::collections::HashSet::new();
 
-                for (name, path) in local_db_files() {
+                for (name, path) in local_db_files_with_active(&pool).await {
                     match get_db_pool(&path).await {
                         Ok(db_pool) => {
                             if let Ok(names) = get_starred_tag_names(&db_pool).await {
@@ -138,22 +140,23 @@ pub(super) async fn handle_command(
             });
         }
         Command::FetchRelatedTags(tag) => {
+            let pool = pool.clone();
             tokio::spawn(async move {
-                let mut all_sets: Vec<Vec<String>> = Vec::new();
+                let mut all_links = Vec::new();
                 let mut errors: Vec<String> = Vec::new();
                 let mut starred: std::collections::HashSet<String> =
                     std::collections::HashSet::new();
 
                 // every database is read, so the connections found are
                 // the ones across all of them (tags match by name)
-                for (name, path) in local_db_files() {
+                for (name, path) in local_db_files_with_active(&pool).await {
                     match get_db_pool(&path).await {
                         Ok(db_pool) => {
                             if let Ok(names) = get_starred_tag_names(&db_pool).await {
                                 starred.extend(names);
                             }
-                            match get_bookmark_tag_sets(&db_pool).await {
-                                Ok(sets) => all_sets.extend(sets),
+                            match get_tag_links(&db_pool).await {
+                                Ok(links) => all_links.push(links),
                                 Err(e) => errors.push(format!("{name}: {e}")),
                             }
                         }
@@ -161,7 +164,13 @@ pub(super) async fn handle_command(
                     }
                 }
 
-                let related = find_related_tags(&tag, &all_sets);
+                // plain number crunching: keep it off the async threads
+                let origin = tag.clone();
+                let related = tokio::task::spawn_blocking(move || {
+                    find_related_tags(&origin, &all_links)
+                })
+                .await
+                .unwrap_or_default();
 
                 let _ = event_tx.try_send(Message::StarredTagsFetched(starred));
                 let _ = event_tx.try_send(Message::RelatedTagsFetched(tag, related, errors));
@@ -178,7 +187,7 @@ pub(super) async fn handle_command(
                     let mut worked = false;
                     let mut errors: Vec<String> = Vec::new();
 
-                    for (db_name, path) in local_db_files() {
+                    for (db_name, path) in local_db_files_with_active(&pool).await {
                         match get_db_pool(&path).await {
                             Ok(db_pool) => match set_tag_starred(&db_pool, &name, starred).await {
                                 Ok(_) => worked = true,
@@ -206,13 +215,14 @@ pub(super) async fn handle_command(
             });
         }
         Command::FetchSuggestionTags => {
+            let pool = pool.clone();
             tokio::spawn(async move {
                 let mut names: std::collections::BTreeSet<String> =
                     std::collections::BTreeSet::new();
 
                 // a database that can't be read is just skipped - this only
                 // feeds suggestions, so it isn't worth an error popup
-                for (_name, path) in local_db_files() {
+                for (_name, path) in local_db_files_with_active(&pool).await {
                     if let Ok(db_pool) = get_db_pool(&path).await
                         && let Ok(tags) = get_tags(&db_pool).await
                     {
@@ -226,12 +236,13 @@ pub(super) async fn handle_command(
             });
         }
         Command::FetchBookmarksForTagAcrossDatabases(tag) => {
+            let pool = pool.clone();
             tokio::spawn(async move {
                 let mut all_results: Vec<(String, String, crate::domain::SavedBookmark)> =
                     Vec::new();
                 let mut errors: Vec<String> = Vec::new();
 
-                for (name, path) in local_db_files() {
+                for (name, path) in local_db_files_with_active(&pool).await {
                     match get_db_pool(&path).await {
                         Ok(db_pool) => {
                             let result =
@@ -500,18 +511,18 @@ pub(super) async fn handle_command(
             });
         }
         Command::GlobalSearch(search_terms, scope) => {
+            let pool = pool.clone();
             tokio::spawn(async move {
                 let mut all_results: Vec<(String, String, crate::domain::SavedBookmark)> =
                     Vec::new();
                 let mut errors: Vec<String> = Vec::new();
 
-                for (name, path) in local_db_files() {
+                for (name, path) in local_db_files_with_active(&pool).await {
                     match get_db_pool(&path).await {
                         Ok(db_pool) => {
                             let result = match &search_terms {
                                 Some(terms) => {
-                                    get_bookmarks_by_query(&db_pool, terms, DEFAULT_LIMIT, scope)
-                                        .await
+                                    search_with_loose_tags(&db_pool, terms, scope).await
                                 }
                                 None => get_all_bookmarks(&db_pool).await,
                             };
@@ -633,7 +644,7 @@ async fn rename_tag(
     let mut total = 0u64;
     let mut errors: Vec<String> = Vec::new();
 
-    for (name, path) in local_db_files() {
+    for (name, path) in local_db_files_with_active(&pool).await {
         let Ok(new_tag) = Tag::try_from(new_name) else {
             unreachable!("validated above");
         };
@@ -695,6 +706,80 @@ fn local_db_files() -> Vec<(String, String)> {
     }
 
     db_files
+}
+
+/// bmm's local databases, plus the one in use when it lives somewhere else
+/// (bmm started with `--db-path`) - so the database you're looking at is
+/// never missing from a search across databases.
+async fn local_db_files_with_active(active: &Pool<Sqlite>) -> Vec<(String, String)> {
+    let mut files = local_db_files();
+
+    // empty for an in-memory database, which has no file to add
+    let active_file: Option<String> =
+        sqlx::query_scalar::<_, String>("SELECT file FROM pragma_database_list WHERE name = 'main'")
+            .fetch_one(active)
+            .await
+            .ok()
+            .filter(|file| !file.is_empty());
+
+    if let Some(active_file) = active_file {
+        let canonical = |path: &str| {
+            std::fs::canonicalize(path).unwrap_or_else(|_| std::path::PathBuf::from(path))
+        };
+        let active_canonical = canonical(&active_file);
+
+        if !files.iter().any(|(_, path)| canonical(path) == active_canonical) {
+            let name = std::path::Path::new(&active_file)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("current database")
+                .to_string();
+            files.push((name, active_file));
+        }
+    }
+
+    files
+}
+
+/// The normal search, plus - for searches that look at tags - the bookmarks
+/// whose tag names match what was typed loosely (words in any order, first
+/// letters of words, no `_` between them), added after the normal results.
+/// A tags-only search takes every loose match; the "match anything" search
+/// only the any-order ones, as it already matches text inside tags.
+async fn search_with_loose_tags(
+    pool: &sqlx::Pool<sqlx::Sqlite>,
+    search_terms: &SearchTerms,
+    scope: SearchScope,
+) -> Result<Vec<crate::domain::SavedBookmark>, crate::persistence::DBError> {
+    let mut results = get_bookmarks_by_query(pool, search_terms, DEFAULT_LIMIT, scope).await?;
+
+    let only_any_order = match scope {
+        SearchScope::Tag => false,
+        SearchScope::All => true,
+        SearchScope::Url | SearchScope::Description => return Ok(results),
+    };
+
+    if results.len() < DEFAULT_LIMIT as usize
+        // the extra matches are a bonus: if they can't be fetched, the
+        // normal results are still shown
+        && let Ok(extra) =
+            get_bookmarks_by_loose_tag_match(pool, search_terms, DEFAULT_LIMIT, only_any_order)
+                .await
+    {
+        let seen: std::collections::HashSet<String> =
+            results.iter().map(|b| b.uri.clone()).collect();
+
+        for bookmark in extra {
+            if results.len() >= DEFAULT_LIMIT as usize {
+                break;
+            }
+            if !seen.contains(&bookmark.uri) {
+                results.push(bookmark);
+            }
+        }
+    }
+
+    Ok(results)
 }
 
 /// Deletes every bookmark in `items` - (uri, source database path, `None`
@@ -982,4 +1067,105 @@ async fn run_link_check(
             cancelled: cancel.load(Ordering::Relaxed),
         }))
         .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::PotentialBookmark;
+    use crate::persistence::test_fixtures::DBPoolFixture;
+
+    async fn save(pool: &Pool<Sqlite>, uri: &str, tags: Vec<&str>) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let draft = DraftBookmark::try_from(PotentialBookmark::from((uri, None, &tags)))
+            .expect("draft bookmark should be initialized");
+
+        create_or_update_bookmark(pool, &draft, now, SaveBookmarkOptions::default())
+            .await
+            .expect("bookmark should be saved");
+    }
+
+    fn uris(bookmarks: &[crate::domain::SavedBookmark]) -> Vec<&str> {
+        let mut uris: Vec<&str> = bookmarks.iter().map(|b| b.uri.as_str()).collect();
+        uris.sort();
+        uris
+    }
+
+    async fn search(pool: &Pool<Sqlite>, typed: &str, scope: SearchScope) -> Vec<String> {
+        let terms = SearchTerms::try_from(typed).expect("terms should parse");
+        let found = search_with_loose_tags(pool, &terms, scope)
+            .await
+            .expect("search should work");
+
+        uris(&found).into_iter().map(String::from).collect()
+    }
+
+    #[tokio::test]
+    async fn tag_search_finds_tags_typed_in_any_order_without_separators() {
+        let fx = DBPoolFixture::new().await;
+        save(&fx.pool, "https://example.com/linux", vec!["learn_linux_method"]).await;
+        save(&fx.pool, "https://example.com/pasta", vec!["cooking", "pasta"]).await;
+
+        for typed in ["methodlinuxlearn", "linmthodlear", "method learn linux"] {
+            assert_eq!(
+                search(&fx.pool, typed, SearchScope::Tag).await,
+                ["https://example.com/linux"],
+                "typed: {typed}"
+            );
+        }
+
+        assert!(search(&fx.pool, "zzzlinux", SearchScope::Tag).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn search_everything_also_finds_them_but_only_by_any_order() {
+        let fx = DBPoolFixture::new().await;
+        save(&fx.pool, "https://example.com/linux", vec!["learn_linux_method"]).await;
+
+        // not a plain substring of anything - only the any-order match finds it
+        assert_eq!(
+            search(&fx.pool, "methodlinuxlearn", SearchScope::All).await,
+            ["https://example.com/linux"]
+        );
+        assert_eq!(
+            search(&fx.pool, "linmthodlear", SearchScope::All).await,
+            ["https://example.com/linux"]
+        );
+
+        // letters-in-order looseness stays out of this wider search
+        save(&fx.pool, "https://example.com/rob", vec!["robust"]).await;
+        assert!(search(&fx.pool, "rst", SearchScope::All).await.is_empty());
+        // ... but a tags-only search does take it, as tag search does
+        assert_eq!(
+            search(&fx.pool, "rst", SearchScope::Tag).await,
+            ["https://example.com/rob"]
+        );
+    }
+
+    #[tokio::test]
+    async fn normal_results_are_not_repeated_and_other_scopes_are_untouched() {
+        let fx = DBPoolFixture::new().await;
+        save(&fx.pool, "https://example.com/linux", vec!["learn_linux_method"]).await;
+
+        // found by the normal search already - listed once
+        assert_eq!(
+            search(&fx.pool, "learn", SearchScope::Tag).await,
+            ["https://example.com/linux"]
+        );
+        assert_eq!(
+            search(&fx.pool, "learn", SearchScope::All).await,
+            ["https://example.com/linux"]
+        );
+
+        // url / title searches never look at tags
+        assert!(search(&fx.pool, "methodlinuxlearn", SearchScope::Url).await.is_empty());
+        assert!(
+            search(&fx.pool, "methodlinuxlearn", SearchScope::Description)
+                .await
+                .is_empty()
+        );
+    }
 }

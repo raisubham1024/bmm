@@ -1,5 +1,5 @@
 use super::DBError;
-use crate::domain::{SavedBookmark, TagStats};
+use crate::domain::{SavedBookmark, TagStats, tag_match_rank, to_lowercase_cow};
 use sqlx::{Pool, Sqlite};
 
 const SEARCH_TERMS_UPPER_LIMIT: usize = 10;
@@ -746,6 +746,100 @@ pub async fn count_bookmarks(pool: &Pool<Sqlite>) -> Result<i64, DBError> {
 
 pub async fn get_all_bookmarks(pool: &Pool<Sqlite>) -> Result<Vec<SavedBookmark>, DBError> {
     get_bookmarks(pool, None, None, vec![], 1000).await
+}
+
+/// Bookmarks that have a tag whose *name* matches what was typed in the
+/// loose way the tag search matches: words in any order, first letters of
+/// words, nothing between them (see `tag_match_rank`) - eg. "methodlinuxlearn"
+/// finds a bookmark tagged `learn_linux_method`. All the search terms are
+/// treated as one piece of text, so their order doesn't matter either.
+///
+/// `only_any_order` keeps just the any-order matches (the ones a plain
+/// `LIKE %term%` search can never find), for searches that already do
+/// substring matching on tags and shouldn't get noisier.
+pub async fn get_bookmarks_by_loose_tag_match(
+    pool: &Pool<Sqlite>,
+    search_terms: &SearchTerms,
+    limit: u16,
+    only_any_order: bool,
+) -> Result<Vec<SavedBookmark>, DBError> {
+    let typed: String = search_terms
+        .iter()
+        .map(|t| t.to_lowercase())
+        .collect::<Vec<_>>()
+        .join("");
+
+    // There are far fewer tags than bookmarks, so first find which tags
+    // match, and only then ask for the bookmarks that have one of them -
+    // no matter how many bookmarks there are, this stays quick.
+    let names: Vec<(String,)> = sqlx::query_as("SELECT name FROM tags")
+        .fetch_all(pool)
+        .await
+        .map_err(|e| DBError::CouldntExecuteQuery("get tag names to match".into(), e))?;
+
+    let matching: Vec<String> = names
+        .into_iter()
+        .map(|(name,)| name)
+        .filter(|name| {
+            tag_match_rank(&to_lowercase_cow(name), &typed)
+                .is_some_and(|rank| !only_any_order || rank >= 4)
+        })
+        .collect();
+
+    if matching.is_empty() {
+        return Ok(vec![]);
+    }
+
+    // handed over as one JSON list, so any number of tags fits in a
+    // single bound value
+    let matching_json = serde_json::to_string(&matching).unwrap_or_else(|_| "[]".to_string());
+
+    sqlx::query_as::<_, SavedBookmark>(
+        r#"
+SELECT
+    b.uri,
+    b.title,
+    GROUP_CONCAT(
+        t.name,
+        ','
+        ORDER BY
+            t.name ASC
+    ) AS tags
+FROM
+    bookmarks b
+    LEFT JOIN bookmark_tags bt ON b.id = bt.bookmark_id
+    LEFT JOIN tags t ON bt.tag_id = t.id
+WHERE
+    b.id IN (
+        SELECT
+            matching_bt.bookmark_id
+        FROM
+            bookmark_tags matching_bt
+            JOIN tags matching_t ON matching_t.id = matching_bt.tag_id
+        WHERE
+            matching_t.name IN (
+                SELECT
+                    value
+                FROM
+                    json_each(?)
+            )
+    )
+GROUP BY
+    b.id,
+    b.uri,
+    b.title,
+    b.updated_at
+ORDER BY
+    b.updated_at DESC
+LIMIT
+    ?
+"#,
+    )
+    .bind(matching_json)
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| DBError::CouldntExecuteQuery("get bookmarks with matching tags".into(), e))
 }
 
 #[cfg(test)]

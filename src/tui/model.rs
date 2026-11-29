@@ -6,7 +6,7 @@ use super::{
     message::{DatabaseRenameOutcome, LinkCheckOutcome, Message},
 };
 use crate::{
-    domain::{SavedBookmark, TagStats},
+    domain::{SavedBookmark, TagStats, tag_match_rank, to_lowercase_cow},
     persistence::{RelatedTag, SearchScope, SearchTerms},
 };
 use ratatui::{
@@ -644,64 +644,49 @@ pub(super) struct Model {
     pub(super) fetching_description: bool,
 }
 
+/// The best few names for what's being typed, for the suggestion lists:
+/// names starting with it first, then the looser matches (shorter names
+/// first within each, as they're the closest fit). Names that are exactly
+/// what was typed, or in `excluded`, are left out, and so is a name that
+/// shows up more than once. Only the names that make the list are copied -
+/// this runs on every keystroke, over every tag there is.
+fn best_tag_matches<'a>(
+    names: impl Iterator<Item = &'a str>,
+    fragment_lower: &str,
+    excluded: &HashSet<String>,
+) -> Vec<String> {
+    let mut candidates: Vec<(u8, usize, &str)> = names
+        .filter_map(|name| {
+            let name_lower = to_lowercase_cow(name);
+            let rank = tag_match_rank(&name_lower, fragment_lower)?;
+
+            (name_lower != fragment_lower && !excluded.contains(name_lower.as_ref()))
+                .then(|| (rank, name.chars().count(), name))
+        })
+        .collect();
+
+    candidates.sort_unstable();
+
+    let mut picked: Vec<String> = Vec::with_capacity(MAX_TAG_SUGGESTIONS);
+    let mut picked_lower: HashSet<String> = HashSet::new();
+
+    for (_, _, name) in candidates {
+        if picked.len() >= MAX_TAG_SUGGESTIONS {
+            break;
+        }
+        if picked_lower.insert(to_lowercase_cow(name).into_owned()) {
+            picked.push(name.to_string());
+        }
+    }
+
+    picked
+}
+
 /// Splits a tags-input value like "foo, bar, ba" into the already-
 /// completed tags before the last comma (trimmed, original casing kept -
 /// `["foo", "bar"]`) and the in-progress fragment after it (trimmed -
 /// `"ba"`). A value with no comma at all is treated as a single
 /// in-progress fragment (no completed tags yet).
-/// How well a typed fragment matches a name, for autocomplete and search -
-/// lower is better, `None` is no match:
-///
-/// - `Some(0)`: the name starts with it ("dp" -> "dp_notes")
-/// - `Some(1)`: it starts a word inside the name, after `_`, `-`, a space
-///   or similar ("dp" -> "edit_dp", "net" -> "learn_networking")
-/// - `Some(2)`: it appears somewhere else inside the name ("dp" -> "xdpx")
-/// - `Some(3)`: its letters appear in the name in the same order *starting
-///   from the name's first letter* (so "leanet" and "lework" both find
-///   "learn_networking", and "dp" finds "dopamine")
-///
-/// Both arguments must already be lowercase.
-pub(super) fn tag_match_rank(name_lower: &str, fragment_lower: &str) -> Option<u8> {
-    if name_lower.starts_with(fragment_lower) {
-        return Some(0);
-    }
-
-    let starts_a_word = name_lower.match_indices(fragment_lower).any(|(i, _)| {
-        name_lower[..i]
-            .chars()
-            .next_back()
-            .is_some_and(|before| !before.is_alphanumeric())
-    });
-    if starts_a_word {
-        return Some(1);
-    }
-
-    if name_lower.contains(fragment_lower) {
-        return Some(2);
-    }
-
-    let mut name_chars = name_lower.chars();
-    let fragment_chars = fragment_lower.chars();
-
-    // the first letter must match the name's first letter
-    if name_lower.chars().next() != fragment_lower.chars().next() {
-        return None;
-    }
-
-    // every letter of the fragment must be found, in order
-    for wanted in fragment_chars {
-        loop {
-            match name_chars.next() {
-                Some(c) if c == wanted => break,
-                Some(_) => continue,
-                None => return None,
-            }
-        }
-    }
-
-    Some(3)
-}
-
 fn split_tags_input(tags_value: &str) -> (Vec<String>, String) {
     let mut parts: Vec<&str> = tags_value.split(',').collect();
     let fragment = parts.pop().unwrap_or("").trim().to_string();
@@ -1421,20 +1406,17 @@ impl Model {
     pub(super) fn filter_tags(&mut self) {
         let query = self.tag_search_input.value().trim().to_lowercase();
 
-        let filtered: Vec<TagStats> = if query.is_empty() {
-            self.visible_tag_pool()
-        } else {
-            self.visible_tag_pool()
-                .iter()
-                .filter(|t| {
-                    let name_lower = t.name.to_lowercase();
-                    // anywhere in the name, or the letters in order from
-                    // the first one (eg. "leanet" -> "learn_networking")
-                    tag_match_rank(&name_lower, &query).is_some()
-                })
-                .cloned()
-                .collect()
-        };
+        // one pass: starred filter and search together, copying only the
+        // tags that stay in the list
+        let filtered: Vec<TagStats> = self
+            .all_tag_items
+            .iter()
+            .filter(|t| !self.showing_starred_tags || self.starred_tags.contains(&t.name))
+            .filter(|t| {
+                query.is_empty() || tag_match_rank(&to_lowercase_cow(&t.name), &query).is_some()
+            })
+            .cloned()
+            .collect();
 
         self.tag_items = TagItems::from(filtered);
     }
@@ -1800,49 +1782,49 @@ impl Model {
     /// live as the user types (matching bmm's existing already-saved
     /// tags, via `all_tag_items`, which is kept fresh by `Command::FetchTags`).
     /// Every tag name worth suggesting in the add/edit screen: the active
-    /// database's tags plus the ones from all other local databases, each
-    /// name once (case-insensitive).
-    fn tag_suggestion_pool(&self) -> Vec<String> {
-        let mut seen: HashSet<String> = HashSet::new();
-        self.all_tag_items
-            .iter()
-            .map(|t| t.name.clone())
-            .chain(
-                self.other_db_tag_names
-                    .iter()
-                    .filter(|_| self.tag_suggest_other_dbs)
-                    .cloned(),
-            )
-            .filter(|name| seen.insert(name.to_lowercase()))
-            .collect()
+    /// database's tags, plus - while Alt+t is on - the ones from all the
+    /// other local databases. (A name in both appears twice; whoever picks
+    /// from this skips the repeats.)
+    fn tag_suggestion_names(&self) -> impl Iterator<Item = &str> {
+        self.all_tag_items.iter().map(|t| t.name.as_str()).chain(
+            self.other_db_tag_names
+                .iter()
+                .filter(|_| self.tag_suggest_other_dbs)
+                .map(String::as_str),
+        )
     }
 
     pub(super) fn recompute_tag_suggestions(&mut self) {
         let (completed, fragment) = split_tags_input(self.edit_tags_input.value());
+        let completed_lower: HashSet<String> =
+            completed.iter().map(|t| t.to_lowercase()).collect();
 
         if self.tag_suggest_all {
             // every tag not already in the field - the ones matching what's
             // typed first, then all the rest alphabetically
             let fragment_lower = fragment.to_lowercase();
-            let completed_lower: HashSet<String> =
-                completed.iter().map(|t| t.to_lowercase()).collect();
 
-            let mut all: Vec<String> = self
-                .tag_suggestion_pool()
-                .into_iter()
-                .filter(|name| !completed_lower.contains(&name.to_lowercase()))
+            let mut all: Vec<((bool, Option<u8>, String), &str)> = self
+                .tag_suggestion_names()
+                .filter(|name| !completed_lower.contains(to_lowercase_cow(name).as_ref()))
+                .map(|name| (name, to_lowercase_cow(name).into_owned()))
+                .map(|(name, name_lower)| {
+                    let rank = if fragment_lower.is_empty() {
+                        None
+                    } else {
+                        tag_match_rank(&name_lower, &fragment_lower)
+                    };
+                    // `None` (no match) must sort after `Some(..)`
+                    ((rank.is_none(), rank, name_lower), name)
+                })
                 .collect();
 
-            all.sort_by_key(|name| {
-                let name_lower = name.to_lowercase();
-                let rank = if fragment_lower.is_empty() {
-                    None
-                } else {
-                    tag_match_rank(&name_lower, &fragment_lower)
-                };
-                // `None` (no match) must sort after `Some(..)`
-                (rank.is_none(), rank, name_lower)
-            });
+            all.sort_unstable();
+            // a name that's in two databases is listed once (they sit
+            // next to each other, having the same sort key)
+            all.dedup_by(|a, b| a.0 == b.0);
+
+            let all: Vec<String> = all.into_iter().map(|(_, name)| name.to_string()).collect();
 
             self.tag_suggestion_selected = if all.is_empty() { None } else { Some(0) };
             self.tag_suggestions = all;
@@ -1854,31 +1836,11 @@ impl Model {
             return;
         }
 
-        let fragment_lower = fragment.to_lowercase();
-        let completed_lower: HashSet<String> =
-            completed.iter().map(|t| t.to_lowercase()).collect();
-
-        let mut matches: Vec<String> = self
-            .tag_suggestion_pool()
-            .into_iter()
-            .filter(|name| {
-                let name_lower = name.to_lowercase();
-                tag_match_rank(&name_lower, &fragment_lower).is_some()
-                    && name_lower != fragment_lower
-                    && !completed_lower.contains(&name_lower)
-            })
-            .collect();
-
-        // names starting with what was typed first, then the looser matches
-        // (shorter names first, as they're the closest fit)
-        matches.sort_by_key(|name| {
-            (
-                tag_match_rank(&name.to_lowercase(), &fragment_lower),
-                name.chars().count(),
-                name.clone(),
-            )
-        });
-        matches.truncate(MAX_TAG_SUGGESTIONS);
+        let matches = best_tag_matches(
+            self.tag_suggestion_names(),
+            &fragment.to_lowercase(),
+            &completed_lower,
+        );
 
         self.tag_suggestion_selected = if matches.is_empty() { None } else { Some(0) };
         self.tag_suggestions = matches;
@@ -2015,28 +1977,11 @@ impl Model {
 
         let fragment_lower = fragment.to_lowercase();
 
-        let mut matches: Vec<String> = self
-            .all_tag_items
-            .iter()
-            .map(|t| t.name.clone())
-            .filter(|name| {
-                let name_lower = name.to_lowercase();
-                tag_match_rank(&name_lower, &fragment_lower).is_some()
-                    && name_lower != fragment_lower
-                    && !completed_lower.contains(&name_lower)
-            })
-            .collect();
-
-        // names starting with what was typed first, then the looser matches
-        // (shorter names first, as they're the closest fit)
-        matches.sort_by_key(|name| {
-            (
-                tag_match_rank(&name.to_lowercase(), &fragment_lower),
-                name.chars().count(),
-                name.clone(),
-            )
-        });
-        matches.truncate(MAX_TAG_SUGGESTIONS);
+        let matches = best_tag_matches(
+            self.all_tag_items.iter().map(|t| t.name.as_str()),
+            &fragment_lower,
+            &completed_lower,
+        );
 
         self.search_tag_suggestion_selected = if matches.is_empty() { None } else { Some(0) };
         self.search_tag_suggestions = matches;
@@ -2189,26 +2134,13 @@ impl Model {
         let fragment_lower = fragment.to_lowercase();
         let original_lower = self.rename_tag_original.to_lowercase();
 
-        let mut matches: Vec<String> = self
-            .all_tag_items
-            .iter()
-            .map(|t| t.name.clone())
-            .filter(|name| {
-                let name_lower = name.to_lowercase();
-                tag_match_rank(&name_lower, &fragment_lower).is_some()
-                    && name_lower != fragment_lower
-                    && name_lower != original_lower
-            })
-            .collect();
-
-        matches.sort_by_key(|name| {
-            (
-                tag_match_rank(&name.to_lowercase(), &fragment_lower),
-                name.chars().count(),
-                name.clone(),
-            )
-        });
-        matches.truncate(MAX_TAG_SUGGESTIONS);
+        // never suggest the tag's own current name
+        let excluded: HashSet<String> = HashSet::from([original_lower]);
+        let matches = best_tag_matches(
+            self.all_tag_items.iter().map(|t| t.name.as_str()),
+            &fragment_lower,
+            &excluded,
+        );
 
         self.rename_tag_suggestion_selected = if matches.is_empty() { None } else { Some(0) };
         self.rename_tag_suggestions = matches;
@@ -3667,76 +3599,6 @@ impl Model {
 }
 
 #[cfg(test)]
-mod tag_match_tests {
-    use super::tag_match_rank;
-
-    #[test]
-    fn prefix_matches_rank_first() {
-        assert_eq!(tag_match_rank("learn_networking", "lea"), Some(0));
-        assert_eq!(tag_match_rank("learn_networking", "learn_net"), Some(0));
-    }
-
-    #[test]
-    fn a_word_inside_the_name_matches() {
-        // "dp" is a word of "edit_dp" - it must show up even though the
-        // name doesn't start with it
-        assert_eq!(tag_match_rank("edit_dp", "dp"), Some(1));
-        assert_eq!(tag_match_rank("learn_networking", "net"), Some(1));
-        assert_eq!(tag_match_rank("video-editing", "edit"), Some(1));
-    }
-
-    #[test]
-    fn text_in_the_middle_of_a_word_still_matches_but_ranks_lower() {
-        assert_eq!(tag_match_rank("xdpx", "dp"), Some(2));
-        assert_eq!(tag_match_rank("learn_networking", "work"), Some(2));
-    }
-
-    #[test]
-    fn letters_further_along_in_order_also_match() {
-        assert_eq!(tag_match_rank("learn_networking", "leanet"), Some(3));
-        assert_eq!(tag_match_rank("learn_networking", "lework"), Some(3));
-        assert_eq!(tag_match_rank("learn_networking", "learking"), Some(3));
-        assert_eq!(tag_match_rank("learn_networking", "leaworking"), Some(3));
-        // "dp" finds "dopamine" too
-        assert_eq!(tag_match_rank("dopamine", "dp"), Some(3));
-    }
-
-    #[test]
-    fn scattered_letters_must_start_with_the_same_letter_and_keep_order() {
-        assert_eq!(tag_match_rank("learn_networking", "lwn"), Some(3));
-        assert_eq!(tag_match_rank("learn_networking", "lnaer"), None);
-        assert_eq!(tag_match_rank("learn_networking", "leaz"), None);
-        assert_eq!(tag_match_rank("learn_networking", "x"), None);
-        // doesn't start with "e" and has no "ep" together
-        assert_eq!(tag_match_rank("learn_networking", "ek"), None);
-    }
-
-    #[test]
-    fn closer_matches_rank_better() {
-        let rank = |name: &str| tag_match_rank(name, "dp");
-
-        assert!(rank("dp_notes") < rank("edit_dp"));
-        assert!(rank("edit_dp") < rank("xdpx"));
-        assert!(rank("xdpx") < rank("dopamine"));
-    }
-
-    #[test]
-    fn database_names_match_the_same_way() {
-        // "le" + "data" typed together finds learn_database.db
-        assert_eq!(tag_match_rank("learn_database.db", "ledata"), Some(3));
-        // a word of the name works too
-        assert_eq!(tag_match_rank("learn_database.db", "data"), Some(1));
-    }
-
-    #[test]
-    fn works_with_emoji_and_other_scripts() {
-        assert_eq!(tag_match_rank("🔥cool_stuff", "🔥st"), Some(3));
-        assert_eq!(tag_match_rank("सुरक्षा", "सक"), Some(3));
-        assert_eq!(tag_match_rank("🔥cool_stuff", "stuff"), Some(1));
-    }
-}
-
-#[cfg(test)]
 mod starred_tag_tests {
     use super::*;
 
@@ -3942,5 +3804,48 @@ mod starred_tag_tests {
         model.filter_tags();
 
         assert_eq!(listed(&model), ["dopamine", "edit_dp", "dp_notes"]);
+    }
+
+    #[tokio::test]
+    async fn tag_search_ignores_the_order_of_what_was_typed() {
+        let mut model =
+            model_with_tags(&["learn_networking", "learn_linux_method", "cooking"], &[]).await;
+
+        for (typed, expected) in [
+            ("networking learn", vec!["learn_networking"]),
+            ("netwlear", vec!["learn_networking"]),
+            ("methodlinuxlearn", vec!["learn_linux_method"]),
+            ("linmthodlear", vec!["learn_linux_method"]),
+            // both tags start with "learn"
+            ("learn", vec!["learn_networking", "learn_linux_method"]),
+        ] {
+            model.tag_search_input = Input::new(typed.to_string());
+            model.filter_tags();
+
+            let mut found = listed(&model);
+            found.sort();
+            let mut expected: Vec<String> = expected.into_iter().map(String::from).collect();
+            expected.sort();
+            assert_eq!(found, expected, "typed: {typed}");
+        }
+    }
+
+    #[tokio::test]
+    async fn tag_suggestions_ignore_the_order_of_what_was_typed() {
+        let mut model =
+            model_with_tags(&["learn_networking", "learn_linux_method", "cooking"], &[]).await;
+        model.active_pane = ActivePane::EditBookmark;
+        model.edit_focus = EditField::Tags;
+
+        for (typed, expected) in [
+            ("netwlear", "learn_networking"),
+            ("rust, linmthodlear", "learn_linux_method"),
+            ("methodlinuxlearn", "learn_linux_method"),
+        ] {
+            model.edit_tags_input = Input::new(typed.to_string());
+            model.recompute_tag_suggestions();
+
+            assert_eq!(model.tag_suggestions, [expected], "typed: {typed}");
+        }
     }
 }

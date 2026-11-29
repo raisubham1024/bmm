@@ -1,6 +1,6 @@
 use super::DBError;
 use sqlx::{Pool, Sqlite};
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::HashMap;
 
 /// A tag connected to another one - directly (they sit together on a
 /// bookmark) or through other tags.
@@ -14,79 +14,173 @@ pub struct RelatedTag {
     pub num_bookmarks: i64,
 }
 
-/// For every bookmark in this database that has tags: the names of its tags.
-pub async fn get_bookmark_tag_sets(pool: &Pool<Sqlite>) -> Result<Vec<Vec<String>>, DBError> {
-    let rows: Vec<(i64, String)> = sqlx::query_as(
-        "SELECT bt.bookmark_id, t.name \
-         FROM bookmark_tags bt \
-         JOIN tags t ON t.id = bt.tag_id \
-         ORDER BY bt.bookmark_id",
+/// Which tags go together on which bookmarks, for one database - just
+/// enough to work out how tags are connected, kept compact (tags are
+/// numbers, their names listed once) so it stays quick on big databases.
+#[derive(Debug, Default)]
+pub struct TagLinks {
+    names: Vec<String>,
+    /// For every bookmark that has tags: indexes into `names`.
+    bookmarks: Vec<Vec<u32>>,
+}
+
+impl TagLinks {
+    /// Builds the links from the tag names of each bookmark.
+    #[cfg(test)]
+    pub fn from_tag_sets(tag_sets: &[Vec<String>]) -> Self {
+        let mut index: HashMap<&str, u32> = HashMap::new();
+        let mut names: Vec<String> = Vec::new();
+        let mut bookmarks: Vec<Vec<u32>> = Vec::new();
+
+        for tags in tag_sets {
+            let ids = tags
+                .iter()
+                .map(|tag| {
+                    *index.entry(tag.as_str()).or_insert_with(|| {
+                        names.push(tag.clone());
+                        (names.len() - 1) as u32
+                    })
+                })
+                .collect();
+            bookmarks.push(ids);
+        }
+
+        Self { names, bookmarks }
+    }
+}
+
+/// Reads the tag links of a database: two plain scans (the tags, and which
+/// tag is on which bookmark) with no joins or per-row text.
+pub async fn get_tag_links(pool: &Pool<Sqlite>) -> Result<TagLinks, DBError> {
+    let tags: Vec<(i64, String)> = sqlx::query_as("SELECT id, name FROM tags")
+        .fetch_all(pool)
+        .await
+        .map_err(|e| DBError::CouldntExecuteQuery("get tags for links".into(), e))?;
+
+    let mut names: Vec<String> = Vec::with_capacity(tags.len());
+    let mut index_of: HashMap<i64, u32> = HashMap::with_capacity(tags.len());
+    for (id, name) in tags {
+        index_of.insert(id, names.len() as u32);
+        names.push(name);
+    }
+
+    let rows: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT bookmark_id, tag_id FROM bookmark_tags ORDER BY bookmark_id",
     )
     .fetch_all(pool)
     .await
-    .map_err(|e| DBError::CouldntExecuteQuery("get bookmark tag sets".into(), e))?;
+    .map_err(|e| DBError::CouldntExecuteQuery("get bookmark tag links".into(), e))?;
 
-    let mut by_bookmark: BTreeMap<i64, Vec<String>> = BTreeMap::new();
-    for (bookmark_id, name) in rows {
-        by_bookmark.entry(bookmark_id).or_default().push(name);
+    // rows come grouped by bookmark: start a new group when the id changes
+    let mut bookmarks: Vec<Vec<u32>> = Vec::new();
+    let mut current: Option<i64> = None;
+    for (bookmark_id, tag_id) in rows {
+        let Some(&tag) = index_of.get(&tag_id) else {
+            continue;
+        };
+
+        if current != Some(bookmark_id) {
+            current = Some(bookmark_id);
+            bookmarks.push(Vec::new());
+        }
+        if let Some(group) = bookmarks.last_mut() {
+            group.push(tag);
+        }
     }
 
-    Ok(by_bookmark.into_values().collect())
+    Ok(TagLinks { names, bookmarks })
 }
 
-/// Finds every tag connected to `origin`, given the tag sets of all the
-/// bookmarks (from any number of databases - tags are matched by name).
+/// Finds every tag connected to `origin`, given the links of any number of
+/// databases (tags are matched by name across them).
 ///
 /// Two tags are connected when some bookmark has both. The result follows
 /// those connections as far as they go: the tag itself, then the tags used
 /// together with it, then the tags used together with those, and so on.
 /// Sorted nearest first, then by name. Empty if no bookmark has `origin`.
-pub fn find_related_tags(origin: &str, bookmark_tag_sets: &[Vec<String>]) -> Vec<RelatedTag> {
-    let mut num_bookmarks: HashMap<&str, i64> = HashMap::new();
-    let mut neighbours: HashMap<&str, BTreeSet<&str>> = HashMap::new();
+///
+/// Walks tag -> bookmarks -> tags, looking at each bookmark once, so the
+/// time grows with the number of tag-on-bookmark entries, however many tags
+/// a bookmark has.
+pub fn find_related_tags(origin: &str, databases: &[TagLinks]) -> Vec<RelatedTag> {
+    // one number per tag name across all databases
+    let mut ids: HashMap<&str, u32> = HashMap::new();
+    let mut names: Vec<&str> = Vec::new();
+    // every bookmark of every database, as global tag numbers (unique each)
+    let mut bookmarks: Vec<Vec<u32>> = Vec::new();
 
-    for tags in bookmark_tag_sets {
-        let unique: BTreeSet<&str> = tags.iter().map(String::as_str).collect();
+    for db in databases {
+        let global: Vec<u32> = db
+            .names
+            .iter()
+            .map(|name| {
+                *ids.entry(name.as_str()).or_insert_with(|| {
+                    names.push(name.as_str());
+                    (names.len() - 1) as u32
+                })
+            })
+            .collect();
 
-        for tag in &unique {
-            *num_bookmarks.entry(tag).or_insert(0) += 1;
-
-            let entry = neighbours.entry(tag).or_default();
-            entry.extend(unique.iter().filter(|other| *other != tag));
+        for local in &db.bookmarks {
+            let mut tags: Vec<u32> = local
+                .iter()
+                .filter_map(|t| global.get(*t as usize).copied())
+                .collect();
+            tags.sort_unstable();
+            tags.dedup();
+            bookmarks.push(tags);
         }
     }
 
-    if !num_bookmarks.contains_key(origin) {
+    let Some(&start) = ids.get(origin) else {
+        return vec![];
+    };
+
+    // which bookmarks each tag is on
+    let mut bookmarks_of: Vec<Vec<u32>> = vec![Vec::new(); names.len()];
+    for (bookmark, tags) in bookmarks.iter().enumerate() {
+        for tag in tags {
+            bookmarks_of[*tag as usize].push(bookmark as u32);
+        }
+    }
+
+    if bookmarks_of[start as usize].is_empty() {
         return vec![];
     }
 
-    let mut hops: HashMap<&str, usize> = HashMap::new();
-    let mut queue: VecDeque<&str> = VecDeque::new();
+    let mut hops: Vec<Option<usize>> = vec![None; names.len()];
+    let mut seen_bookmark: Vec<bool> = vec![false; bookmarks.len()];
+    let mut queue: std::collections::VecDeque<u32> = std::collections::VecDeque::new();
 
-    let origin_key = num_bookmarks
-        .get_key_value(origin)
-        .map(|(k, _)| *k)
-        .unwrap_or(origin);
-    hops.insert(origin_key, 0);
-    queue.push_back(origin_key);
+    hops[start as usize] = Some(0);
+    queue.push_back(start);
 
     while let Some(tag) = queue.pop_front() {
-        let next_hops = hops[tag] + 1;
+        let next_hops = hops[tag as usize].unwrap_or(0) + 1;
 
-        for other in neighbours.get(tag).into_iter().flatten() {
-            if !hops.contains_key(other) {
-                hops.insert(other, next_hops);
-                queue.push_back(other);
+        for &bookmark in &bookmarks_of[tag as usize] {
+            if std::mem::replace(&mut seen_bookmark[bookmark as usize], true) {
+                continue;
+            }
+
+            for &other in &bookmarks[bookmark as usize] {
+                if hops[other as usize].is_none() {
+                    hops[other as usize] = Some(next_hops);
+                    queue.push_back(other);
+                }
             }
         }
     }
 
     let mut related: Vec<RelatedTag> = hops
-        .into_iter()
-        .map(|(name, hops)| RelatedTag {
-            name: name.to_string(),
-            hops,
-            num_bookmarks: num_bookmarks[name],
+        .iter()
+        .enumerate()
+        .filter_map(|(tag, hops)| {
+            hops.map(|hops| RelatedTag {
+                name: names[tag].to_string(),
+                hops,
+                num_bookmarks: bookmarks_of[tag].len() as i64,
+            })
         })
         .collect();
     related.sort_by(|a, b| a.hops.cmp(&b.hops).then_with(|| a.name.cmp(&b.name)));
@@ -102,10 +196,13 @@ mod tests {
     use crate::persistence::{SaveBookmarkOptions, create_or_update_bookmark};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn sets(raw: &[&[&str]]) -> Vec<Vec<String>> {
-        raw.iter()
+    fn related_of(origin: &str, raw: &[&[&str]]) -> Vec<RelatedTag> {
+        let sets: Vec<Vec<String>> = raw
+            .iter()
             .map(|tags| tags.iter().map(|t| t.to_string()).collect())
-            .collect()
+            .collect();
+
+        find_related_tags(origin, &[TagLinks::from_tag_sets(&sets)])
     }
 
     fn summary(related: &[RelatedTag]) -> Vec<(&str, usize, i64)> {
@@ -118,14 +215,15 @@ mod tests {
     #[test]
     fn follows_connections_through_other_tags() {
         // cyber - hacking - ctf - writeups, and an unrelated cooking - pasta
-        let sets = sets(&[
-            &["cyber", "hacking"],
-            &["hacking", "ctf"],
-            &["ctf", "writeups"],
-            &["cooking", "pasta"],
-        ]);
-
-        let related = find_related_tags("cyber", &sets);
+        let related = related_of(
+            "cyber",
+            &[
+                &["cyber", "hacking"],
+                &["hacking", "ctf"],
+                &["ctf", "writeups"],
+                &["cooking", "pasta"],
+            ],
+        );
 
         assert_eq!(
             summary(&related),
@@ -140,13 +238,14 @@ mod tests {
 
     #[test]
     fn counts_bookmarks_and_sorts_nearest_first_then_by_name() {
-        let sets = sets(&[
-            &["cyber", "zeta", "alpha"],
-            &["cyber", "alpha"],
-            &["alpha", "deep"],
-        ]);
-
-        let related = find_related_tags("cyber", &sets);
+        let related = related_of(
+            "cyber",
+            &[
+                &["cyber", "zeta", "alpha"],
+                &["cyber", "alpha"],
+                &["alpha", "deep"],
+            ],
+        );
 
         assert_eq!(
             summary(&related),
@@ -161,30 +260,65 @@ mod tests {
 
     #[test]
     fn a_tag_that_is_never_used_with_others_only_lists_itself() {
-        let sets = sets(&[&["solo"], &["a", "b"]]);
+        let related = related_of("solo", &[&["solo"], &["a", "b"]]);
 
-        assert_eq!(summary(&find_related_tags("solo", &sets)), [("solo", 0, 1)]);
+        assert_eq!(summary(&related), [("solo", 0, 1)]);
     }
 
     #[test]
     fn an_unknown_tag_has_nothing_related() {
-        let sets = sets(&[&["a", "b"]]);
-
-        assert!(find_related_tags("nope", &sets).is_empty());
+        assert!(related_of("nope", &[&["a", "b"]]).is_empty());
     }
 
     #[test]
     fn duplicate_names_on_one_bookmark_count_once() {
-        let sets = sets(&[&["a", "a", "b"]]);
+        let related = related_of("a", &[&["a", "a", "b"]]);
+
+        assert_eq!(summary(&related), [("a", 0, 1), ("b", 1, 1)]);
+    }
+
+    #[test]
+    fn a_tag_with_no_bookmarks_has_nothing_related() {
+        // known by name, but on no bookmark
+        let links = TagLinks {
+            names: vec!["lonely".to_string()],
+            bookmarks: vec![],
+        };
+
+        assert!(find_related_tags("lonely", &[links]).is_empty());
+    }
+
+    #[test]
+    fn databases_are_joined_by_tag_name() {
+        // "cyber" goes with "hacking" in one database, and "hacking" with
+        // "ctf" in another - so ctf is two steps from cyber
+        let first = TagLinks::from_tag_sets(&[vec!["cyber".into(), "hacking".into()]]);
+        let second = TagLinks::from_tag_sets(&[
+            vec!["ctf".into(), "hacking".into()],
+            vec!["hacking".into()],
+        ]);
+
+        let related = find_related_tags("cyber", &[first, second]);
 
         assert_eq!(
-            summary(&find_related_tags("a", &sets)),
-            [("a", 0, 1), ("b", 1, 1)]
+            summary(&related),
+            [("cyber", 0, 1), ("hacking", 1, 3), ("ctf", 2, 1)]
         );
     }
 
+    #[test]
+    fn a_bookmark_with_many_tags_connects_them_all_in_one_step() {
+        let many: Vec<String> = (0..200).map(|i| format!("t{i}")).collect();
+        let links = TagLinks::from_tag_sets(&[many]);
+
+        let related = find_related_tags("t0", &[links]);
+
+        assert_eq!(related.len(), 200);
+        assert!(related.iter().skip(1).all(|r| r.hops == 1));
+    }
+
     #[tokio::test]
-    async fn reads_the_tag_sets_of_every_tagged_bookmark() {
+    async fn reads_the_links_of_a_database() {
         // GIVEN
         let fixture = DBPoolFixture::new().await;
         let pool = &fixture.pool;
@@ -206,23 +340,13 @@ mod tests {
         }
 
         // WHEN
-        let mut sets = get_bookmark_tag_sets(pool).await.unwrap();
-        for tags in &mut sets {
-            tags.sort();
-        }
-        sets.sort();
+        let links = get_tag_links(pool).await.unwrap();
+        let related = find_related_tags("cyber", &[links]);
 
-        // THEN (the bookmark without tags isn't there)
+        // THEN (the bookmark without tags plays no part)
         assert_eq!(
-            sets,
-            vec![
-                vec!["cyber".to_string(), "hacking".to_string()],
-                vec!["ctf".to_string(), "hacking".to_string()],
-            ]
-            .into_iter()
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>()
+            summary(&related),
+            [("cyber", 0, 1), ("hacking", 1, 2), ("ctf", 2, 1)]
         );
     }
 }

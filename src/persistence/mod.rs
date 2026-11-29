@@ -7,7 +7,7 @@ mod notes;
 mod related_tags;
 mod star;
 mod tag_star;
-mod test_fixtures;
+pub(crate) mod test_fixtures;
 mod update;
 
 pub use create::*;
