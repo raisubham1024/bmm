@@ -24,6 +24,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   selected mode, `Alt+m`/`Esc`/`q` closes it without switching. Selecting a
   mode reuses that mode's existing shortcut logic exactly, so behavior is
   identical to typing the shortcut key directly.
+- Added [a TUI search guide](SEARCH.md) explaining loose tag matching in
+  searches and suggestions, plus related-tag exploration with `Ctrl+T`.
+
+### Changed
+
+- TUI tag search and suggestions now find names through ranked loose matches,
+  including word-start, in-order letter, and words-in-any-order matching. The
+  Everything search scope adds only the words-in-any-order matches; the Tags
+  scope includes all loose matches. URL and Description scopes are unchanged.
+- Related-tag exploration now includes the active database when it was opened
+  with `--db-path` outside bmm's standard database directory.
 
 ### Fixed
 
