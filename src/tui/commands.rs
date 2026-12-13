@@ -86,10 +86,14 @@ pub(super) enum Command {
     /// `None` meaning the currently active database). Used for "delete all
     /// currently listed bookmarks" (`D`).
     DeleteBookmarks(Vec<(String, Option<String>)>),
-    FetchNote(String),
-    FetchNoteExists(String),
+    /// The note commands carry the source database path of the bookmark
+    /// (`None` meaning the currently active database), since results of a
+    /// cross-database search can come from any database.
+    FetchNote(String, Option<String>),
+    FetchNoteExists(String, Option<String>),
     SaveNote {
         uri: String,
+        target_db_path: Option<String>,
         note: Option<String>,
     },
     UpdateBookmark {

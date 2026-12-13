@@ -1038,7 +1038,8 @@ pub fn update(model: &mut Model, msg: Message) -> Vec<Command> {
         Message::StartNoteEdit => {
             if let Some(uri) = model.get_selected_bookmark_uri() {
                 model.note_action = NoteAction::Edit;
-                cmds.push(Command::FetchNote(uri));
+                model.note_db_path = model.get_selected_source_db_path();
+                cmds.push(Command::FetchNote(uri, model.note_db_path.clone()));
             }
         }
         Message::RequestDeleteNote => {
@@ -1050,13 +1051,17 @@ pub fn update(model: &mut Model, msg: Message) -> Vec<Command> {
             Ok(note) => model.handle_note_fetched(uri, note),
             Err(e) => model.user_message = Some(UserMessage::error(&format!("{e}"))),
         },
-        Message::NoteExistenceFetched(uri, result) => {
+        Message::NoteExistenceFetched(uri, db_path, result) => {
             // Background enrichment for the details box - failures aren't
             // shown to the user, the "Notes" line just stays hidden and
             // it'll be retried next time this bookmark is selected.
             if let Ok(has_note) = result {
                 for item in model.bookmark_items.items.iter_mut() {
-                    if item.bookmark.uri == uri {
+                    // the same uri can be listed from several databases,
+                    // each with its own note
+                    if item.bookmark.uri == uri
+                        && item.source_db.as_ref().map(|(_, path)| path) == db_path.as_ref()
+                    {
                         item.has_note = Some(has_note);
                     }
                 }
@@ -1081,7 +1086,10 @@ pub fn update(model: &mut Model, msg: Message) -> Vec<Command> {
                     !model.note_input.value().trim().is_empty()
                 };
                 for item in model.bookmark_items.items.iter_mut() {
-                    if item.bookmark.uri == model.note_uri {
+                    if item.bookmark.uri == model.note_uri
+                        && item.source_db.as_ref().map(|(_, path)| path)
+                            == model.note_db_path.as_ref()
+                    {
                         item.has_note = Some(has_note);
                     }
                 }
@@ -1162,6 +1170,7 @@ pub fn update(model: &mut Model, msg: Message) -> Vec<Command> {
                         cmds.push(Command::SaveNote {
                             uri: model.note_uri.clone(),
                             note,
+                            target_db_path: model.note_db_path.clone(),
                         });
                         model.active_pane = ActivePane::Notes;
                     }
@@ -1170,7 +1179,11 @@ pub fn update(model: &mut Model, msg: Message) -> Vec<Command> {
                     }
                     PendingConfirmation::DeleteNote(uri) => {
                         model.note_action = NoteAction::Delete;
-                        cmds.push(Command::SaveNote { uri, note: None });
+                        cmds.push(Command::SaveNote {
+                            uri,
+                            note: None,
+                            target_db_path: model.note_db_path.clone(),
+                        });
                         model.active_pane = ActivePane::List;
                     }
                     PendingConfirmation::TooManyLinksWarning(_) => {
@@ -1249,6 +1262,49 @@ mod tests {
     use super::*;
     use crate::domain::{SavedBookmark, TagStats};
     use crate::persistence::RelatedTag;
+
+    #[tokio::test]
+    async fn notes_of_global_search_results_use_their_source_database() {
+        let mut model = model_on_the_bookmarks_of_a_tag("rust").await;
+        let bookmark = || SavedBookmark {
+            uri: "https://example.com".to_string(),
+            title: None,
+            tags: None,
+        };
+        let path = Some("/data/other.db".to_string());
+
+        let cmds = update(
+            &mut model,
+            Message::GlobalSearchFinished(
+                vec![(
+                    "other.db".to_string(),
+                    "/data/other.db".to_string(),
+                    bookmark(),
+                )],
+                vec![],
+            ),
+        );
+        model.active_pane = ActivePane::List;
+        model.bookmark_items.state.select(Some(0));
+        let check = model.maybe_fetch_note_existence_for_selected();
+        assert!(
+            cmds.iter()
+                .chain(check.iter())
+                .any(|c| matches!(c, Command::FetchNoteExists(_, p) if *p == path))
+        );
+
+        update(
+            &mut model,
+            Message::NoteExistenceFetched(bookmark().uri, path.clone(), Ok(true)),
+        );
+        assert_eq!(model.bookmark_items.items[0].has_note, Some(true));
+
+        let cmds = update(&mut model, Message::StartNoteEdit);
+        assert!(
+            cmds.iter()
+                .any(|c| matches!(c, Command::FetchNote(_, p) if *p == path))
+        );
+    }
 
     async fn model_on_the_bookmarks_of_a_tag(tag: &str) -> Model {
         let pool = sqlx::SqlitePool::connect("sqlite://:memory:")

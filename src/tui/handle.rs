@@ -432,26 +432,50 @@ pub(super) async fn handle_command(
                 let _ = event_tx.try_send(Message::TagRenamed(old_name, new_name, result));
             });
         }
-        Command::FetchNote(uri) => {
+        Command::FetchNote(uri, db_path) => {
             let pool = pool.clone();
             tokio::spawn(async move {
-                let result = get_note(&pool, &uri).await;
+                let result = match &db_path {
+                    Some(path) => match get_db_pool(path).await {
+                        Ok(db_pool) => get_note(&db_pool, &uri).await,
+                        Err(e) => Err(e),
+                    },
+                    None => get_note(&pool, &uri).await,
+                };
                 let _ = event_tx.try_send(Message::NoteFetched(uri, result));
             });
         }
-        Command::FetchNoteExists(uri) => {
+        Command::FetchNoteExists(uri, db_path) => {
             let pool = pool.clone();
             tokio::spawn(async move {
-                let result = get_note(&pool, &uri).await.map(|note| note.is_some());
-                let _ = event_tx.try_send(Message::NoteExistenceFetched(uri, result));
+                let result = match &db_path {
+                    Some(path) => match get_db_pool(path).await {
+                        Ok(db_pool) => get_note(&db_pool, &uri).await,
+                        Err(e) => Err(e),
+                    },
+                    None => get_note(&pool, &uri).await,
+                }
+                .map(|note| note.is_some());
+                let _ = event_tx.try_send(Message::NoteExistenceFetched(uri, db_path, result));
             });
         }
-        Command::SaveNote { uri, note } => {
+        Command::SaveNote {
+            uri,
+            note,
+            target_db_path,
+        } => {
             let pool = pool.clone();
             tokio::spawn(async move {
-                let result = set_note(&pool, &uri, note)
-                    .await
-                    .map_err(|e| format!("{e}"));
+                let result: Result<(), String> = async {
+                    let target_pool = match &target_db_path {
+                        Some(path) => get_db_pool(path).await.map_err(|e| format!("{e}"))?,
+                        None => pool,
+                    };
+                    set_note(&target_pool, &uri, note)
+                        .await
+                        .map_err(|e| format!("{e}"))
+                }
+                .await;
                 let _ = event_tx.try_send(Message::NoteSaved(result));
             });
         }

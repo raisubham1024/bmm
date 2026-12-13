@@ -186,7 +186,7 @@ pub enum Message {
     StartNoteEdit,
     RequestDeleteNote,
     NoteFetched(String, Result<Option<String>, DBError>),
-    NoteExistenceFetched(String, Result<bool, DBError>),
+    NoteExistenceFetched(String, Option<String>, Result<bool, DBError>),
     NoteInputGotEvent(Event),
     RequestSaveNote,
     RequestExitNote,

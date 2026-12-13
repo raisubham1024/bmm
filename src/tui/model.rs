@@ -540,6 +540,9 @@ pub(super) struct Model {
     pub(super) rename_tag_suggestions: Vec<String>,
     pub(super) rename_tag_suggestion_selected: Option<usize>,
     pub(super) note_uri: String,
+    /// Source database of the bookmark whose note is being worked on
+    /// (`None` meaning the currently active database).
+    pub(super) note_db_path: Option<String>,
     pub(super) note_input: Input,
     pub(super) note_original: Option<String>,
     pub(super) note_action: NoteAction,
@@ -762,6 +765,7 @@ impl Model {
             rename_tag_suggestions: vec![],
             rename_tag_suggestion_selected: None,
             note_uri: String::new(),
+            note_db_path: None,
             note_input: Input::default(),
             note_original: None,
             note_action: NoteAction::Edit,
@@ -1400,7 +1404,10 @@ impl Model {
             return None;
         }
 
-        Some(Command::FetchNoteExists(item.bookmark.uri.clone()))
+        Some(Command::FetchNoteExists(
+            item.bookmark.uri.clone(),
+            item.source_db.as_ref().map(|(_, path)| path.clone()),
+        ))
     }
 
     pub(super) fn filter_tags(&mut self) {
@@ -3528,7 +3535,8 @@ impl Model {
     pub(super) fn request_delete_note_for_selected(&mut self) -> Option<Command> {
         let uri = self.get_selected_bookmark_uri()?;
         self.note_action = NoteAction::Delete;
-        Some(Command::FetchNote(uri))
+        self.note_db_path = self.get_selected_source_db_path();
+        Some(Command::FetchNote(uri, self.note_db_path.clone()))
     }
 
     pub(super) fn handle_note_fetched(&mut self, uri: String, note: Option<String>) {
